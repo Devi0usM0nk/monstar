@@ -100,16 +100,7 @@ for a listener on a tailnet address (port 7297 by default),
 or
 .BI unix:// path\fR.
 HTTPS defaults to port 443 and verifies the certificate chain and the DNS
-name or IP address using OpenSSL 3. Only an empty path or / is accepted;
-credentials, queries and fragments are rejected. No insecure fallback or
-redirect following is provided.
-.B SSL_CERT_FILE
-and
-.B SSL_CERT_DIR
-override the compiled trust locations. An explicitly empty value disables
-that source. The Nix launcher supplies its CA bundle only when
-.B SSL_CERT_FILE
-is unset.
+name or IP address. No insecure fallback or redirect following is provided.
 .TP
 .BI \-\-rex\-block " id"
 With
@@ -316,6 +307,14 @@ Override the resource directory used to find installed themes.
 .TP
 .B SHELL
 Default child command when no command is otherwise configured.
+.TP
+.B SSL_CERT_DIR
+Override the default trusted CA certificate directory for HTTPS.
+When unset, the default directory is used. An empty value disables this source.
+.TP
+.B SSL_CERT_FILE
+Override the default trusted CA certificate file for HTTPS.
+When unset, the default file is used. An empty value disables this source.
 .TP
 .B TERM
 The inherited value is replaced with the

@@ -607,6 +607,7 @@ test {
     _ = Renderer;
     _ = @import("resize.zig");
     _ = @import("rex.zig");
+    _ = @import("HttpsBridge.zig");
     _ = @import("ScrollbackSearch.zig");
     _ = @import("ScrollDetector.zig");
     _ = @import("WebSocket.zig");

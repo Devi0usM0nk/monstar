@@ -84,21 +84,6 @@ monstar --rex xps --rex-block block:01a20d64-cc52-7054-973c-4555d07099a5
 monstar --rex https://rex.example.com
 ```
 
-HTTPS verifies the certificate chain and the requested DNS name or IP address
-with OpenSSL 3. It sends SNI only for DNS names and preserves the remote HTTP
-authority, including an explicit port. HTTPS targets accept only an empty
-path or `/`, without credentials, queries or fragments. There is no insecure
-mode, redirect following or fallback to HTTP.
-
-The client captures `SSL_CERT_FILE` and `SSL_CERT_DIR` when the window starts.
-Unset values use OpenSSL's compiled trust locations; explicitly empty values
-disable that source. For a private CA, set `SSL_CERT_FILE` to its PEM bundle.
-The Nix launcher supplies the packaged CA bundle only when `SSL_CERT_FILE`
-is unset, for both CLI and desktop launches. Prebuilt tarballs need OpenSSL 3
-and the distribution's CA certificates installed; they do not bundle roots.
-See [HTTPS transport](docs/https-transport.md) for lifetime and cancellation
-limits.
-
 Run `monstar --help`, `man monstar`, or `man 5 monstar` for the complete
 command and configuration reference.
 

@@ -94,8 +94,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // Shared bindings for the font/input stack and native OpenSSL APIs.
-    // Application logic stays in Zig; this header only imports libraries.
+    // Font stack: fontconfig (discovery) + FreeType (rasterization) +
+    // HarfBuzz (shaping), imported through one translated C header.
     const translate_c = b.addTranslateC(.{
         .root_source_file = b.path("src/c.h"),
         .target = target,
