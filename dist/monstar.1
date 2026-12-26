@@ -96,8 +96,20 @@ for this machine's server,
 .IR host [: port ]
 for a listener on a tailnet address (port 7297 by default),
 .BI http:// host\fR[\fP: port\fR]\fP\fR,
-or
-.BI unix:// path\fR.
+.BI unix:// path\fR,
+or an
+.B ssh://
+target interpreted by Rex, such as
+.BR ssh://user@host/path/to/rex.sock .
+SSH requires a compatible
+.B rex
+executable on PATH and uses its internal SSH tunnel helper.
+Authentication dialogs default to Cancel. Tab moves focus, Escape cancels,
+and PgUp/PgDn pages long security details. Secret entry is masked and accepts
+Ctrl+Shift+V or primary-selection paste; compositor IME input is disabled.
+SSH preparation has no default timeout. Window close stops the helper route
+before joining the client, including when a WebSocket upgrade, read, or write
+is blocked.
 HTTPS endpoints are not supported.
 .TP
 .BI \-\-rex\-block " id"

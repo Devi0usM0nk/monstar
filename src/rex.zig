@@ -16,6 +16,7 @@
 const std = @import("std");
 const vt = @import("ghostty-vt");
 const WebSocket = @import("WebSocket.zig");
+const SshTunnel = @import("SshTunnel.zig");
 
 const posix = std.posix;
 const linux = std.os.linux;
@@ -35,14 +36,15 @@ const close_block_ended = 4000;
 pub const Endpoint = union(enum) {
     unix: []const u8,
     tcp: struct { host: []const u8, port: u16 },
+    ssh: []const u8,
 };
 
 pub const EndpointError = error{ InvalidEndpoint, TlsUnsupported, OutOfMemory };
 
 /// Parse a `--rex` target: `local` (or empty) for this machine's server,
 /// `unix:///path` or `/path`, `http://host[:port]`, or `host[:port]` for a
-/// tailnet listener (port 7297 by default). HTTPS needs TLS, which the
-/// client does not do yet.
+/// tailnet listener (port 7297 by default), or `ssh://TARGET` interpreted by
+/// Rex's internal SSH helper. HTTPS needs TLS, which the client does not do yet.
 pub fn parseEndpoint(arena: std.mem.Allocator, target: []const u8, environ: std.process.Environ) EndpointError!Endpoint {
     if (target.len == 0 or std.mem.eql(u8, target, "local")) {
         if (environ.getPosix("REX_SERVER")) |server| {
@@ -55,6 +57,10 @@ pub fn parseEndpoint(arena: std.mem.Allocator, target: []const u8, environ: std.
     if (std.mem.startsWith(u8, target, "unix://")) return .{ .unix = target["unix://".len..] };
     if (target[0] == '/') return .{ .unix = target };
     if (std.mem.startsWith(u8, target, "https://")) return error.TlsUnsupported;
+    if (std.mem.startsWith(u8, target, "ssh://")) {
+        if (target.len == "ssh://".len or std.mem.indexOfScalar(u8, target, 0) != null or !std.unicode.utf8ValidateSlice(target)) return error.InvalidEndpoint;
+        return .{ .ssh = target };
+    }
     if (std.mem.startsWith(u8, target, "http://")) {
         const rest = target["http://".len..];
         return parseHostPort(rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len], 80);
@@ -318,6 +324,10 @@ fn connect(io: std.Io, endpoint: Endpoint) !Connection {
             const host_name = try std.Io.net.HostName.init(tcp.host);
             const stream = try host_name.connect(io, tcp.port, .{ .mode = .stream });
             return .{ .fd = stream.socket.handle, .host = tcp.host };
+        },
+        .ssh => |target| {
+            const connection = try SshTunnel.connect(io, target);
+            return .{ .fd = connection.fd, .host = connection.host };
         },
     }
 }
@@ -1053,7 +1063,11 @@ test "endpoints accept local, unix, http, and tailnet host forms" {
     try std.testing.expectEqualStrings("fd7a::1", (try parseEndpoint(arena, "fd7a::1", environ)).tcp.host);
 
     try std.testing.expectError(error.TlsUnsupported, parseEndpoint(arena, "https://box", environ));
-    try std.testing.expectError(error.InvalidEndpoint, parseEndpoint(arena, "ssh://me@box", environ));
+    try std.testing.expectEqualStrings("ssh://me@box", (try parseEndpoint(arena, "ssh://me@box", environ)).ssh);
+    try std.testing.expectError(error.InvalidEndpoint, parseEndpoint(arena, "ssh://", environ));
+    try std.testing.expectError(error.InvalidEndpoint, parseEndpoint(arena, "ssh://box\x00suffix", environ));
+    const inherited: std.process.Environ = .{ .block = .{ .slice = &.{"REX_SERVER=ssh://alias"} } };
+    try std.testing.expectEqualStrings("ssh://alias", (try parseEndpoint(arena, "local", inherited)).ssh);
     try std.testing.expectError(error.InvalidEndpoint, parseEndpoint(arena, "box:0", environ));
 }
 

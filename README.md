@@ -73,7 +73,9 @@ monstar --working-directory ~/src \
 Pass `--rex` to open a new shell on a [Rex](https://www.superlogical.com/rex)
 server instead of a local command. The target is `local`, a host with a Rex
 tailnet listener (`--extra-listen tailnet://:7297`), `http://host:port`, or
-`unix:///path`. Each window is one shell in the server's `monstar` session,
+`unix:///path`. An `ssh://` target uses Rex's SSH helper, for example
+`ssh://user@host/path/to/rex.sock`; Rex interprets the target and SSH configuration.
+Each window is one shell in the server's `monstar` session,
 and closing the window closes the shell. Super+D closes the window but leaves
 the shell running, and `--rex-block` opens a window on it again:
 
@@ -81,6 +83,14 @@ the shell running, and `--rex-block` opens a window on it again:
 monstar --rex xps
 monstar --rex xps --rex-block block:01a20d64-cc52-7054-973c-4555d07099a5
 ```
+
+SSH requires a compatible `rex` executable on `PATH`. Host confirmation,
+passphrase and other authentication requests appear in a dialog; Cancel is
+the default. Tab moves between controls, Escape cancels, and PgUp/PgDn shows
+long security details. Secret entry supports editing and Ctrl+Shift+V or
+primary-selection paste without sending the answer to the terminal. Compositor
+IME input is disabled in secret dialogs. See [SSH transport](docs/ssh-transport.md)
+for the tested helper version and cancellation limitations.
 
 Run `monstar --help`, `man monstar`, or `man 5 monstar` for the complete
 command and configuration reference.

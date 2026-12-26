@@ -318,7 +318,7 @@ fn printUsage(init: std.process.Init) !void {
         \\  -- command...                      Run command through /bin/sh -c
         \\      --rex TARGET                   Open a new shell on a Rex server:
         \\                                     local, HOST[:PORT], http://HOST[:PORT],
-        \\                                     or unix:///PATH
+        \\                                     unix:///PATH, or ssh://TARGET (via Rex)
         \\      --rex-block ID                 With --rex, attach to a running shell
         \\                                     of the server's monstar session
         \\
@@ -607,6 +607,8 @@ test {
     _ = Renderer;
     _ = @import("resize.zig");
     _ = @import("rex.zig");
+    _ = @import("SshTunnel.zig");
+    _ = @import("ssh_launch.zig");
     _ = @import("ScrollbackSearch.zig");
     _ = @import("ScrollDetector.zig");
     _ = @import("WebSocket.zig");

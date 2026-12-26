@@ -31,6 +31,7 @@ const Link = @import("Link.zig");
 const Modal = @import("Modal.zig");
 const Pty = @import("Pty.zig");
 const rex = @import("rex.zig");
+const SshTunnel = @import("SshTunnel.zig");
 const ReadPipeline = @import("ReadPipeline.zig");
 const Renderer = @import("Renderer.zig");
 const AsyncRaster = @import("AsyncRaster.zig");
@@ -80,6 +81,8 @@ const ModalAction = union(enum) {
     /// An OSC 52 read of this selection kind waits for its reply. Choices
     /// follow ReadChoice.
     osc52_read: u8,
+    ssh: struct { attachment: u64, registration: u64, serial: u64, kind: SshTunnel.Kind },
+    dismiss,
 };
 
 const ActiveModal = struct {
@@ -106,6 +109,10 @@ const read_choices = [_]Modal.Choice{
     .{ .label = "Allow" },
     .{ .label = "Deny", .key = 'd' },
 };
+
+const ssh_choices = [_]Modal.Choice{ .{ .label = "Continue" }, .{ .label = "Cancel" } };
+const ssh_confirm_choices = [_]Modal.Choice{ .{ .label = "Trust" }, .{ .label = "Cancel" } };
+const dismiss_choices = [_]Modal.Choice{.{ .label = "Close" }};
 
 /// A left press that may become a Kitty drag-out gesture.
 const DragPress = struct {
@@ -241,6 +248,8 @@ hold: bool,
 /// The Rex block standing in for the child (`--rex`). `pty.master` is then
 /// the client's socket, and `child_pid` is 0.
 rex_client: ?*rex.Client,
+/// Separate authentication/lifetime handle; the Rex client owns no transport.
+ssh_transport: ?*SshTunnel = null,
 /// Session bus connection, used for notifications and future desktop settings.
 /// `void` when built with `-Ddbus=false`.
 dbus: DbusHandle,
@@ -321,6 +330,9 @@ link_press: ?LinkPress,
 /// Open dialog. It takes all keyboard input, and the terminal gets no
 /// pointer presses or motion while it is open.
 modal: ?ActiveModal,
+/// Destination selected when a paste starts. Retiring its dialog discards
+/// the result; Clipboard keeps its existing single-transfer lifecycle.
+paste_destination: enum { terminal, modal, discard } = .terminal,
 drag_press: ?DragPress,
 /// Wheel state accumulated between pointer frame events.
 scroll_pixels: f64,
@@ -702,8 +714,20 @@ pub fn init(
         if (dbus_connection) |*connection| connection.deinit();
     };
 
-    // The client's thread ends once the pty's deinit closes its socket,
-    // so this errdefer must run after that one.
+    const ssh_transport: ?*SshTunnel = if (options.rex) |target| transport: {
+        var arena: std.heap.ArenaAllocator = .init(alloc);
+        defer arena.deinit();
+        const endpoint = rex.parseEndpoint(arena.allocator(), target, environ) catch |err| switch (err) {
+            error.OutOfMemory => return err,
+            else => break :transport null, // Preserve worker-side endpoint errors.
+        };
+        break :transport switch (endpoint) {
+            .ssh => |ssh_target| try SshTunnel.retain(environ, ssh_target, .{}),
+            else => null,
+        };
+    } else null;
+    errdefer if (ssh_transport) |transport| transport.release();
+
     var rex_client: ?*rex.Client = null;
     errdefer if (rex_client) |client| client.deinit();
     var pty: Pty = if (options.rex) |target| pty: {
@@ -727,7 +751,10 @@ pub fn init(
         .xpixel = @intCast(startup_size.cols * font.cell_width),
         .ypixel = @intCast(startup_size.rows * font.cell_height),
     });
-    errdefer pty.deinit();
+    errdefer {
+        if (ssh_transport) |transport| transport.requestStop();
+        pty.deinit();
+    }
 
     // When enabled, move the child into its own transient systemd scope
     // before it can exec. The gate holds the child so grandchildren cannot
@@ -885,6 +912,7 @@ pub fn init(
         .child_exited = false,
         .hold = options.hold,
         .rex_client = rex_client,
+        .ssh_transport = ssh_transport,
         .dbus = dbus_connection,
         .dbus_fd = -1,
         .pending_open_uri = null,
@@ -1986,10 +2014,17 @@ fn setNonblocking(fd: posix.fd_t) void {
 }
 
 pub fn deinit(self: *App) void {
+    if (self.modal) |active| {
+        var closed = active;
+        self.modal = null;
+        self.deinitModal(&closed);
+    }
+    if (self.ssh_transport) |transport| transport.detachPromptSink();
     self.hangupChild();
     self.pipeline.deinit();
     self.pty.deinit();
     if (self.rex_client) |client| client.deinit();
+    if (self.ssh_transport) |transport| transport.release();
     self.cancelDrag();
     self.selection_gesture.deinit(&self.term);
     if (self.async_raster_loader) |*loader| loader.deinit();
@@ -2001,7 +2036,6 @@ pub fn deinit(self: *App) void {
     self.async_job.deinit(self.alloc, &self.kitty_cache);
     if (self.hovered_link) |link| self.alloc.free(link.uri);
     if (self.link_press) |press| self.alloc.free(press.uri);
-    if (self.modal) |*active| self.deinitModal(active);
     self.kitty_cache.deinit(self.alloc);
     self.clearImeText();
     if (self.search) |*search| search.deinit(self.alloc, &self.term);
@@ -2076,6 +2110,7 @@ pub fn run(self: *App) !void {
         .{ .fd = if (self.rex_client) |client| client.ready_fd else -1, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = self.cursor_blink_fd, .events = posix.POLL.IN, .revents = 0 },
         .{ .fd = self.spare_buffers_fd, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = if (self.ssh_transport) |transport| transport.notificationFd() else -1, .events = posix.POLL.IN, .revents = 0 },
     } ++ @as([Clipboard.max_outgoing_transfers]posix.pollfd, @splat(.{ .fd = -1, .events = posix.POLL.OUT, .revents = 0 }));
     const wl_fd = &fds[0];
     const pipeline_fd = &fds[1];
@@ -2099,7 +2134,8 @@ pub fn run(self: *App) !void {
     const rex_snapshot_fd = &fds[19];
     const cursor_blink_fd = &fds[20];
     const spare_buffers_fd = &fds[21];
-    const outgoing_clipboard_fds = fds[22..][0..Clipboard.max_outgoing_transfers];
+    const ssh_prompt_fd = &fds[22];
+    const outgoing_clipboard_fds = fds[23..][0..Clipboard.max_outgoing_transfers];
 
     while (self.window.running and (!self.child_exited or self.hold)) {
         self.expireDbusRequests();
@@ -2185,6 +2221,10 @@ pub fn run(self: *App) !void {
         }
         if (rex_snapshot_fd.revents & posix.POLL.IN != 0) {
             try self.installRexSnapshot();
+        }
+        if (ssh_prompt_fd.revents & posix.POLL.IN != 0) {
+            self.ssh_transport.?.acknowledgeNotifications();
+            self.refreshSshPrompt();
         }
         if (pipeline_fd.revents & posix.POLL.IN != 0) {
             try self.drainPipeline();
@@ -2281,6 +2321,7 @@ pub fn run(self: *App) !void {
 }
 
 fn hangupChild(self: *App) void {
+    if (self.ssh_transport) |transport| transport.requestStop();
     // The gather thread must be joined before the master can be closed;
     // stop() is idempotent and deinit covers the child-exited path.
     self.pipeline.stop();
@@ -3654,6 +3695,16 @@ test "clipboard-read policies answer OSC 52 reads while a selection is offered" 
         defer alloc.destroy(app.window);
         app.window.cursor_shape = .text;
         app.keyboard.state = null;
+        app.keyboard.compose_state = null;
+        app.window.text_input = null;
+        app.window.text_input_enabled = false;
+        app.repeat_fd = try createTimerFd();
+        defer _ = linux.close(app.repeat_fd);
+        app.ime_focused = false;
+        app.ime_preedit = null;
+        app.ime_pending_commit = null;
+        app.ime_pending_preedit = null;
+        app.paste_destination = .terminal;
         app.modal = null;
         defer if (app.modal) |*active| app.deinitModal(active);
         app.link_press = null;
@@ -3994,7 +4045,10 @@ fn pointerEvent(ctx: *anyopaque, event: wl.Pointer.Event) void {
         .button => |button| {
             self.last_serial = button.serial;
             // Releases still finish gestures that began before the modal.
-            if (self.modal != null and button.state == .pressed) return;
+            if (self.modal != null and button.state == .pressed) {
+                if (button.button == 274) self.beginPaste(.primary);
+                return;
+            }
             if (button.state == .pressed) self.stopFling();
             if (button.button == 272) { // BTN_LEFT
                 if (button.state == .released) self.endDragPress();
@@ -4442,6 +4496,8 @@ fn openModal(self: *App, content: Modal.Content, action: ModalAction, arm_delay_
         return;
     }
     self.modal = .{ .modal = modal.?, .action = action, .armed_at_ns = monotonicNs() + arm_delay_ns };
+    self.modal.?.modal.resize(self.term.cols, self.term.rows);
+    self.modalInputBoundary();
     self.cancelLinkPress();
     self.syncHoveredLink(true);
     self.requestFullAsyncRedraw();
@@ -4451,13 +4507,22 @@ fn handleModalKey(self: *App, event: vt.input.KeyEvent) void {
     const active = &self.modal.?;
     const result = active.modal.handleKey(event, monotonicNs() >= active.armed_at_ns);
     switch (result) {
-        .ignored => {},
-        .moved => self.requestFullAsyncRedraw(),
+        .ignored => {
+            if (event.action == .release or event.mods.alt or event.mods.super) return;
+            if (event.mods.ctrl) {
+                if (event.action == .press and event.mods.shift and event.unshifted_codepoint == 'v') self.beginPaste(.clipboard);
+            } else self.insertModalText(event.utf8);
+        },
+        .moved => {
+            if (self.paste_destination == .modal) self.paste_destination = .discard;
+            self.modalInputBoundary();
+            self.requestFullAsyncRedraw();
+        },
         .picked => |choice| {
             var closed = self.modal.?;
             self.modal = null;
             defer self.deinitModal(&closed);
-            self.runModalAction(closed.action, choice);
+            self.completeModalAction(closed.action, choice, closed.modal.answer());
             self.syncHoveredLink(true);
             self.requestFullAsyncRedraw();
         },
@@ -4465,7 +4530,24 @@ fn handleModalKey(self: *App, event: vt.input.KeyEvent) void {
 }
 
 fn runModalAction(self: *App, action: ModalAction, choice: usize) void {
+    self.completeModalAction(action, choice, null);
+}
+
+fn completeModalAction(self: *App, action: ModalAction, choice: usize, answer: ?[]const u8) void {
     switch (action) {
+        .dismiss => {},
+        .ssh => |prompt| {
+            const transport = self.ssh_transport orelse return;
+            const text: ?[]const u8 = if (choice != 0) null else switch (prompt.kind) {
+                .confirm => "yes",
+                .message => "",
+                .secret => answer,
+            };
+            _ = transport.reply(prompt.attachment, prompt.registration, prompt.serial, text) catch |err| {
+                self.openModal(.{ .title = "SSH answer could not be sent", .detail = @errorName(err), .message = "The answer was discarded. No text was sent to the terminal.", .choices = &dismiss_choices, .focused = 0, .cancel = 0 }, .dismiss, 0);
+                return;
+            };
+        },
         .open_link => |uri| switch (@as(LinkChoice, @fromBackingInt(@intCast(choice)))) {
             .open => self.openUri(uri),
             .copy => self.copyLink(uri),
@@ -4479,6 +4561,8 @@ fn runModalAction(self: *App, action: ModalAction, choice: usize) void {
 }
 
 fn deinitModal(self: *App, active: *ActiveModal) void {
+    if (self.paste_destination == .modal) self.paste_destination = .discard;
+    self.modalInputBoundary();
     self.freeModalAction(active.action);
     active.modal.deinit();
 }
@@ -4487,7 +4571,74 @@ fn freeModalAction(self: *App, action: ModalAction) void {
     switch (action) {
         .open_link => |uri| self.alloc.free(uri),
         .osc52_read => {},
+        .ssh, .dismiss => {},
     }
+}
+
+fn insertModalText(self: *App, text: []const u8) void {
+    const active = if (self.modal) |*value| value else return;
+    if (monotonicNs() < active.armed_at_ns or !active.modal.entryFocused()) return;
+    active.modal.insertText(text) catch {
+        active.modal.content.message = "Text could not be inserted. Nothing was added.";
+    };
+    self.requestFullAsyncRedraw();
+}
+
+fn secretEntryActive(self: *const App) bool {
+    return if (self.modal) |active| active.modal.content.entry_mode == .secret else false;
+}
+
+fn modalInputBoundary(self: *App) void {
+    self.cancelRepeat();
+    self.keyboard.resetTransientState();
+    self.clearImeText();
+    self.window.disableTextInput();
+    if (self.ime_focused and !self.secretEntryActive()) self.window.enableTextInput(self.textInputCursorRect(self.currentCursorState()));
+}
+
+fn refreshSshPrompt(self: *App) void {
+    const transport = self.ssh_transport orelse return;
+    if (transport.preparationCancelled()) {
+        self.window.running = false;
+        return;
+    }
+    if (self.modal) |*active| if (active.action == .ssh) {
+        const prompt = active.action.ssh;
+        if (transport.isCurrent(prompt.attachment, prompt.registration, prompt.serial)) return;
+        var closed = active.*;
+        self.modal = null;
+        self.deinitModal(&closed);
+        self.syncHoveredLink(true);
+        self.requestFullAsyncRedraw();
+    };
+    var prompt = (transport.currentPrompt(self.alloc) catch {
+        transport.cancelOffered();
+        return;
+    }) orelse return;
+    defer prompt.deinit(self.alloc);
+    const rest = prompt.target["ssh://".len..];
+    const authority = rest[0 .. std.mem.indexOfAny(u8, rest, "/?#") orelse rest.len];
+    const host = authority[if (std.mem.lastIndexOfScalar(u8, authority, '@')) |at| at + 1 else 0..];
+    const detail = std.fmt.allocPrint(self.alloc, "SSH host: {s}\n\n{s}", .{ host, prompt.text }) catch {
+        transport.cancelOffered();
+        return;
+    };
+    defer self.alloc.free(detail);
+    self.openModal(.{
+        .title = switch (prompt.kind) {
+            .confirm => "Trust this SSH host?",
+            .secret => "SSH authentication",
+            .message => "SSH interaction",
+        },
+        .detail = detail,
+        .detail_mode = .paged,
+        .message = if (prompt.kind == .message) "Continue acknowledges this message; it does not confirm authentication." else "",
+        .choices = if (prompt.kind == .confirm) &ssh_confirm_choices else &ssh_choices,
+        .focused = 1,
+        .cancel = 1,
+        .entry_mode = if (prompt.kind == .secret) .secret else .none,
+        .submit_choice = if (prompt.kind == .secret) 0 else null,
+    }, .{ .ssh = .{ .attachment = prompt.attachment, .registration = prompt.registration, .serial = prompt.serial, .kind = prompt.kind } }, unsolicited_modal_delay_ns);
 }
 
 fn copyLink(self: *App, uri: []const u8) void {
@@ -4880,12 +5031,29 @@ test "copy brackets snap in, hold, and retract into their corners" {
 /// Ask the offer's owner to stream its contents into a pipe; the read
 /// end joins the poll loop and the paste completes on EOF.
 fn beginPaste(self: *App, target: Clipboard.Target) void {
-    _ = self.clipboard.request(target, .{ .terminal = target });
+    if (self.modal) |*active| {
+        if (monotonicNs() >= active.armed_at_ns and active.modal.entryFocused() and active.modal.layout(self.term.cols, self.term.rows).usable) {
+            switch (self.clipboard.request(target, .{ .terminal = target })) {
+                .started => self.paste_destination = .modal,
+                .busy, .unavailable => {
+                    active.modal.content.message = "Paste is unavailable. No text was inserted.";
+                    self.requestFullAsyncRedraw();
+                },
+            }
+        }
+        return;
+    }
+    if (self.clipboard.request(target, .{ .terminal = target }) == .started) self.paste_destination = .terminal;
 }
 
 fn expireClipboardTransfers(self: *App) void {
     const osc52_kind = self.clipboard.osc52ReadKind();
     if (!self.clipboard.expireTransfers()) return;
+    if (self.paste_destination == .modal) if (self.modal) |*active| {
+        active.modal.content.message = "Paste expired. No text was inserted.";
+        self.requestFullAsyncRedraw();
+    };
+    self.paste_destination = .terminal;
     if (osc52_kind) |kind| self.writeOsc52ClipboardReport(kind, "");
     self.failStartedKittyRead(.EIO);
     self.pumpKittyClipboard();
@@ -4906,6 +5074,7 @@ test "expired Kitty read fails and unblocks the next queued request" {
     app.alloc = alloc;
     app.clipboard = .init(alloc, null, null);
     defer app.clipboard.deinit();
+    app.paste_destination = .terminal;
     app.kitty_clipboard = .init(alloc);
     defer app.kitty_clipboard.deinit();
     app.write_queue = .empty;
@@ -4933,21 +5102,47 @@ test "expired Kitty read fails and unblocks the next queued request" {
 
 fn readClipboardTransfer(self: *App) void {
     const osc52_kind = self.clipboard.osc52ReadKind();
+    const destination = self.paste_destination;
     const event = self.clipboard.readTransfer() catch |err| {
         log.warn("clipboard transfer failed: {}", .{err});
+        self.paste_destination = .terminal;
+        if (destination == .modal) if (self.modal) |*active| {
+            active.modal.content.message = "Paste failed. No text was inserted.";
+            self.requestFullAsyncRedraw();
+        };
         if (osc52_kind) |kind| self.writeOsc52ClipboardReport(kind, "");
         self.failStartedKittyRead(.EIO);
         self.pumpKittyClipboard();
         return;
     } orelse return;
+    self.paste_destination = .terminal;
     defer self.pumpKittyClipboard();
     defer self.clipboard.finishEvent();
     switch (event) {
-        .terminal => |paste| self.writeTerminalPaste(
-            .{ .clipboard = clipboardLocation(paste.target) },
-            paste.mime,
-            paste.data,
-        ),
+        .terminal => |paste| switch (destination) {
+            .discard => {},
+            .terminal => self.writeTerminalPaste(
+                .{ .clipboard = clipboardLocation(paste.target) },
+                paste.mime,
+                paste.data,
+            ),
+            .modal => {
+                const active = self.modal orelse return;
+                if (!active.modal.entryFocused() or monotonicNs() < active.armed_at_ns) return;
+                if (std.mem.eql(u8, paste.mime, "STRING")) {
+                    const decoded = clipboard_format.decodeLatin1(self.alloc, paste.data) catch {
+                        self.modal.?.modal.content.message = "Paste failed. No text was inserted.";
+                        self.requestFullAsyncRedraw();
+                        return;
+                    };
+                    defer {
+                        std.crypto.secureZero(u8, decoded);
+                        self.alloc.free(decoded);
+                    }
+                    self.insertModalText(decoded);
+                } else self.insertModalText(paste.data);
+            },
+        },
         .osc52_read => |read| self.writeOsc52ClipboardReport(read.kind, read.data),
         .kitty_read => |read| {
             const request = switch (self.kitty_clipboard.front().?.*) {
@@ -6802,7 +6997,10 @@ fn textInputEvent(ctx: *anyopaque, event: zwp.TextInputV3.Event) void {
     switch (event) {
         .enter => {
             self.ime_focused = true;
-            self.window.enableTextInput(self.textInputCursorRect(self.currentCursorState()));
+            if (self.secretEntryActive()) {
+                self.window.disableTextInput();
+                self.clearImeText();
+            } else self.window.enableTextInput(self.textInputCursorRect(self.currentCursorState()));
         },
         .leave => {
             self.ime_focused = false;
@@ -6811,10 +7009,10 @@ fn textInputEvent(ctx: *anyopaque, event: zwp.TextInputV3.Event) void {
             self.resetPendingIme();
         },
         .preedit_string => |preedit| {
-            self.replaceImeText(&self.ime_pending_preedit, if (preedit.text) |text| std.mem.sliceTo(text, 0) else null);
+            if (!self.secretEntryActive()) self.replaceImeText(&self.ime_pending_preedit, if (preedit.text) |text| std.mem.sliceTo(text, 0) else null);
         },
         .commit_string => |commit| {
-            self.replaceImeText(&self.ime_pending_commit, if (commit.text) |text| std.mem.sliceTo(text, 0) else null);
+            if (!self.secretEntryActive()) self.replaceImeText(&self.ime_pending_commit, if (commit.text) |text| std.mem.sliceTo(text, 0) else null);
         },
         .delete_surrounding_text => {},
         .done => {
@@ -7460,6 +7658,7 @@ fn fontSizeShortcutAction(event: vt.input.KeyEvent) ?FontSizeAction {
 
 fn onKey(self: *App, evdev_keycode: u32, action: vt.input.KeyAction) void {
     var utf8_buf: [16]u8 = undefined;
+    defer std.crypto.secureZero(u8, &utf8_buf);
     const event = self.keyboard.translate(&utf8_buf, evdev_keycode, action) orelse return;
 
     if (self.modal != null) return self.handleModalKey(event);
@@ -9047,6 +9246,10 @@ fn applyTerminalSize(self: *App) !void {
     }
     const cols = self.layout.columns;
     const rows = self.layout.rows;
+    if (self.modal) |*active| {
+        active.modal.resize(cols, rows);
+        if (self.paste_destination == .modal) self.paste_destination = .discard;
+    }
     if (self.terminalSizeStale()) {
         const cells_changed = cols != self.term.cols or rows != self.term.rows;
         if (cells_changed) log.debug("resize to {d}x{d} cells", .{ cols, rows });

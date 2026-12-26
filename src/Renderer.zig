@@ -942,6 +942,13 @@ pub fn drawModal(
     const focus = state.colors.palette[4];
 
     const l = modal.layout(state.cols, state.rows);
+    if (!l.usable) {
+        if (state.rows > 0 and state.cols > 0) {
+            try grid.fillRect(0, 0, grid.width, self.font.cell_height, argb(surface));
+            try self.drawModalLine(grid, .{ .text = "Esc: cancel" }, 0, 0, state.cols, fg, .regular);
+        }
+        return;
+    }
     const cw = self.font.cell_width;
     const ch = self.font.cell_height;
     const box_x: u31 = l.x * cw;
@@ -957,7 +964,7 @@ pub fn drawModal(
 
     const content = &modal.content;
     try self.drawModalLine(grid, l.title, l.inner_x, l.title_y, l.inner_width, fg, .bold);
-    if (l.detail_len > 0) {
+    if (l.detail_len > 0 and content.detail_mode == .literal) {
         try grid.fillRect((l.inner_x - 1) * cw, l.detail_y * ch, (l.inner_width + 2) * cw, @as(u31, l.detail_len) * ch, argb(well));
     }
     for (l.detail[0..l.detail_len], 0..) |line, i| {
@@ -965,6 +972,27 @@ pub fn drawModal(
     }
     for (l.message[0..l.message_len], 0..) |line, i| {
         try self.drawModalLine(grid, line, l.inner_x, l.message_y + @as(u16, @intCast(i)), l.inner_width, muted, .regular);
+    }
+    if (l.page_last - l.page_first < l.page_total) {
+        var buffer: [96]u8 = undefined;
+        const indicator = try std.fmt.bufPrint(&buffer, "{d}-{d}/{d} PgUp/PgDn", .{ l.page_first + 1, l.page_last, l.page_total });
+        try self.drawModalLine(grid, .{ .text = indicator }, l.inner_x, l.page_y, l.inner_width, muted, .regular);
+    }
+    if (content.entry_mode == .secret) {
+        try grid.fillRect(l.inner_x * cw, l.entry_y * ch, @as(u31, l.inner_width) * cw, ch, argb(well));
+        const lo = @min(modal.mask.cursor, modal.mask.anchor);
+        const hi = @max(modal.mask.cursor, modal.mask.anchor);
+        for (0..l.entry_len) |i| {
+            const x: u31 = l.inner_x + @as(u31, @intCast(i));
+            const selected = l.entry_start + i >= lo and l.entry_start + i < hi;
+            if (selected) try grid.fillRect(x * cw, l.entry_y * ch, cw, ch, argb(idle));
+            try self.drawModalLine(grid, .{ .text = "*" }, x, l.entry_y, 1, fg, .regular);
+        }
+        if (modal.entryFocused()) {
+            const x: u31 = l.inner_x + @as(u31, @intCast(modal.mask.cursor - l.entry_start));
+            try grid.fillRect(x * cw, l.entry_y * ch, t, ch, argb(focus));
+            try grid.fillRect(l.inner_x * cw, (l.entry_y + 1) * ch - t, @as(u31, l.inner_width) * cw, t, argb(focus));
+        }
     }
 
     // Buttons grow a quarter cell above and below their label row, into the
@@ -979,7 +1007,7 @@ pub fn drawModal(
     for (content.choices, 0..) |choice, i| {
         const label_width: u31 = @intCast(Modal.textWidth(choice.label));
         const width = label_width + 2 * Modal.button_padding;
-        const focused = i == modal.focused;
+        const focused = modal.focused == .choice and i == modal.focused.choice;
         try grid.fillRect(x * cw, row_y, width * cw, button_h, argb(idle));
         if (focused) {
             const out = ring_gap + ring_t;
@@ -994,7 +1022,7 @@ pub fn drawModal(
         }
         const label_x = x + Modal.button_padding;
         try self.drawModalLine(grid, .{ .text = choice.label }, label_x, l.buttons_y, label_width, fg, if (focused) .bold else .regular);
-        if (choice.key) |key| underline: {
+        if (if (content.entry_mode == .none) choice.key else null) |key| underline: {
             const index = for (choice.label, 0..) |byte, j| {
                 if (std.ascii.toLower(byte) == key) break j;
             } else break :underline;
