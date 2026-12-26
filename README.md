@@ -73,14 +73,31 @@ monstar --working-directory ~/src \
 Pass `--rex` to open a new shell on a [Rex](https://www.superlogical.com/rex)
 server instead of a local command. The target is `local`, a host with a Rex
 tailnet listener (`--extra-listen tailnet://:7297`), `http://host:port`, or
-`unix:///path`. Each window is one shell in the server's `monstar` session,
+`unix:///path`. Use `https://host[:port]` for a TLS listener (port 443 by
+default). Each window is one shell in the server's `monstar` session,
 and closing the window closes the shell. Super+D closes the window but leaves
 the shell running, and `--rex-block` opens a window on it again:
 
 ```sh
 monstar --rex xps
 monstar --rex xps --rex-block block:01a20d64-cc52-7054-973c-4555d07099a5
+monstar --rex https://rex.example.com
 ```
+
+HTTPS verifies the certificate chain and the requested DNS name or IP address
+with OpenSSL 3. It sends SNI only for DNS names and preserves the remote HTTP
+authority, including an explicit port. HTTPS targets accept only an empty
+path or `/`, without credentials, queries or fragments. There is no insecure
+mode, redirect following or fallback to HTTP.
+
+The client captures `SSL_CERT_FILE` and `SSL_CERT_DIR` when the window starts.
+Unset values use OpenSSL's compiled trust locations; explicitly empty values
+disable that source. For a private CA, set `SSL_CERT_FILE` to its PEM bundle.
+The Nix launcher supplies the packaged CA bundle only when `SSL_CERT_FILE`
+is unset, for both CLI and desktop launches. Prebuilt tarballs need OpenSSL 3
+and the distribution's CA certificates installed; they do not bundle roots.
+See [HTTPS transport](docs/https-transport.md) for lifetime and cancellation
+limits.
 
 Run `monstar --help`, `man monstar`, or `man 5 monstar` for the complete
 command and configuration reference.
@@ -451,6 +468,7 @@ Building requires:
 - Wayland 1.25 core schema
 - `wayland-protocols` 1.49
 - Dev libs for wayland, fontconfig, freeType, harfbuzz, and xkbcommon
+- OpenSSL 3 development libraries (`libssl-dev` on Debian/Ubuntu) and CA certificates
 - Monstar negotiates protocol versions at runtime to support older compositors
 
 [mise](https://mise.jdx.dev) installs the development toolchain that

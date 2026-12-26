@@ -25,7 +25,7 @@
             inherit version;
             src = self;
 
-            nativeBuildInputs = [ pkgs.zig_0_17 pkgs.pkg-config pkgs.ncurses ];
+            nativeBuildInputs = [ pkgs.zig_0_17 pkgs.pkg-config pkgs.ncurses pkgs.makeWrapper ];
             buildInputs = [
               pkgs.wayland
               pkgs.wayland-scanner
@@ -35,6 +35,8 @@
               pkgs.harfbuzz
               pkgs.libxkbcommon
               pkgs.vulkan-headers
+              pkgs.openssl
+              pkgs.cacert
             ];
 
             zigDeps = pkgs.zig_0_17.fetchDeps {
@@ -45,6 +47,13 @@
 
             postConfigure = ''
               ln -s ${finalAttrs.zigDeps} "$ZIG_GLOBAL_CACHE_DIR/p"
+            '';
+
+            # CLI, nix run and the desktop entry use this same launcher.
+            # --set-default would replace an explicitly empty override.
+            postFixup = ''
+              wrapProgram "$out/bin/monstar" \
+                --run 'if [ -z "''${SSL_CERT_FILE+x}" ]; then export SSL_CERT_FILE=${pkgs.cacert}/etc/ssl/certs/ca-bundle.crt; fi'
             '';
 
             doInstallCheck = true;

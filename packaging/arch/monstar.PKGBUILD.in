@@ -7,12 +7,14 @@ arch=('x86_64' 'aarch64')
 url='https://github.com/rockorager/monstar'
 license=('MIT')
 depends=(
+  'ca-certificates'
   'dbus'
   'fontconfig'
   'freetype2'
   'glibc'
   'harfbuzz'
   'libxkbcommon'
+  'openssl>=3'
   'wayland'
 )
 makedepends=(

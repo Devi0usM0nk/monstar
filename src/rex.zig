@@ -16,6 +16,7 @@
 const std = @import("std");
 const vt = @import("ghostty-vt");
 const WebSocket = @import("WebSocket.zig");
+const HttpsBridge = @import("HttpsBridge.zig");
 
 const posix = std.posix;
 const linux = std.os.linux;
@@ -35,14 +36,15 @@ const close_block_ended = 4000;
 pub const Endpoint = union(enum) {
     unix: []const u8,
     tcp: struct { host: []const u8, port: u16 },
+    https: struct { host: []const u8, port: u16 },
 };
 
-pub const EndpointError = error{ InvalidEndpoint, TlsUnsupported, OutOfMemory };
+pub const EndpointError = error{ InvalidEndpoint, OutOfMemory };
 
 /// Parse a `--rex` target: `local` (or empty) for this machine's server,
 /// `unix:///path` or `/path`, `http://host[:port]`, or `host[:port]` for a
-/// tailnet listener (port 7297 by default). HTTPS needs TLS, which the
-/// client does not do yet.
+/// tailnet listener (port 7297 by default), or `https://host[:port]` for a
+/// verified TLS listener. HTTPS accepts only an empty path or `/`.
 pub fn parseEndpoint(arena: std.mem.Allocator, target: []const u8, environ: std.process.Environ) EndpointError!Endpoint {
     if (target.len == 0 or std.mem.eql(u8, target, "local")) {
         if (environ.getPosix("REX_SERVER")) |server| {
@@ -54,7 +56,24 @@ pub fn parseEndpoint(arena: std.mem.Allocator, target: []const u8, environ: std.
     }
     if (std.mem.startsWith(u8, target, "unix://")) return .{ .unix = target["unix://".len..] };
     if (target[0] == '/') return .{ .unix = target };
-    if (std.mem.startsWith(u8, target, "https://")) return error.TlsUnsupported;
+    if (std.mem.startsWith(u8, target, "https://")) {
+        const rest = target["https://".len..];
+        const end = std.mem.indexOfScalar(u8, rest, '/') orelse rest.len;
+        if (end < rest.len and !std.mem.eql(u8, rest[end..], "/")) return error.InvalidEndpoint;
+        const authority = rest[0..end];
+        for (authority) |byte| if (byte <= 0x20 or byte >= 0x7f or std.mem.indexOfScalar(u8, "@?#%\\", byte) != null)
+            return error.InvalidEndpoint;
+        const tcp = (try parseHostPort(authority, 443)).tcp;
+        const ip = std.Io.net.IpAddress.parse(tcp.host, tcp.port) catch null;
+        if (authority.len == 0 or (ip != null and ip.? == .ip6 and authority[0] != '[')) return error.InvalidEndpoint;
+        if (authority[0] == '[' and (ip == null or ip.? != .ip6)) return error.InvalidEndpoint;
+        if (ip == null) std.Io.net.HostName.validate(tcp.host) catch return error.InvalidEndpoint;
+        const host_end = if (authority[0] == '[') tcp.host.len + 2 else tcp.host.len;
+        if (host_end < authority.len) for (authority[host_end + 1 ..]) |byte| {
+            if (!std.ascii.isDigit(byte)) return error.InvalidEndpoint;
+        };
+        return .{ .https = .{ .host = tcp.host, .port = tcp.port } };
+    }
     if (std.mem.startsWith(u8, target, "http://")) {
         const rest = target["http://".len..];
         return parseHostPort(rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len], 80);
@@ -307,7 +326,230 @@ const Connection = struct {
     host: []const u8,
 };
 
-fn connect(io: std.Io, endpoint: Endpoint) !Connection {
+// This is a reference to App-owned Client storage, never a lifetime owner.
+// Failed/stopped registrations stay sealed until the actual owner collects.
+var https_mutex: std.atomic.Mutex = .unlocked;
+var https_binding: ?*Client = null;
+
+const HttpsProvider = struct {
+    state: enum { registered, starting, live, failed, stopping, stopped } = .registered,
+    bridge: ?*HttpsBridge = null,
+    thread: ?std.Thread = null,
+    failure: anyerror = error.HttpsProviderFailed,
+    runtime: [:0]const u8,
+    ca_file: ?[:0]const u8,
+    ca_dir: ?[:0]const u8,
+    /// Original HTTP Host text, including brackets and any explicit port.
+    http_host: []const u8,
+    /// Level-triggered state latch; waiters must not consume it.
+    changed_fd: posix.fd_t,
+    /// Separate persistent stop latch, also polled by the native worker.
+    stop_fd: posix.fd_t,
+    addresses: [16]std.Io.net.IpAddress = undefined,
+    address_count: usize = 0,
+
+    fn addAddress(p: *HttpsProvider, address: std.Io.net.IpAddress) void {
+        if (p.address_count == p.addresses.len) return;
+        p.addresses[p.address_count] = address;
+        p.address_count += 1;
+    }
+
+    fn lookup(self: *Client) !void {
+        const p = &self.https_provider.?;
+        const endpoint = self.endpoint.?.https;
+        if (std.Io.net.IpAddress.parse(endpoint.host, endpoint.port)) |ip| {
+            p.addAddress(ip);
+            return;
+        } else |_| {}
+        const HostName = std.Io.net.HostName;
+        var results_buffer: [32]HostName.LookupResult = undefined;
+        var results: std.Io.Queue(HostName.LookupResult) = .init(&results_buffer);
+        const Result = union(enum) { lookup: HostName.LookupError!void, stop: anyerror!void };
+        var select_buffer: [2]Result = undefined;
+        var select: std.Io.Select(Result) = .init(self.io, &select_buffer);
+        // Cancellation collects DNS and its watcher before stack/backing exit.
+        // This is cooperative, not a bound on native root/crypto/kernel calls.
+        defer select.cancelDiscard();
+        try select.concurrent(.lookup, HostName.lookup, .{
+            try HostName.init(endpoint.host), self.io, &results, .{ .port = endpoint.port },
+        });
+        try select.concurrent(.stop, watchHttpsStop, .{ self, HttpsBridge.now() + 15000 });
+        switch (try select.await()) {
+            .lookup => |result| try result,
+            .stop => |result| {
+                try result;
+                return error.Canceled;
+            },
+        }
+        while (results.getOne(self.io)) |result| {
+            if (result == .address) p.addAddress(result.address);
+        } else |err| switch (err) {
+            error.Closed => {},
+            else => return err,
+        }
+        if (p.address_count == 0) return error.NoAddressReturned;
+    }
+};
+
+fn lockHttps() void {
+    while (!https_mutex.tryLock()) std.Thread.yield() catch {};
+}
+
+fn watchHttpsStop(self: *Client, deadline: i64) !void {
+    while (true) {
+        var fds = [_]posix.pollfd{.{ .fd = self.https_provider.?.stop_fd, .events = posix.POLL.IN, .revents = 0 }};
+        if (try posix.poll(&fds, 0) != 0) return error.Canceled;
+        if (HttpsBridge.now() >= deadline) return error.HttpsOpenTimedOut;
+        try self.io.sleep(.fromMilliseconds(10), .awake);
+    }
+}
+
+fn runHttps(self: *Client) void {
+    const p = &self.https_provider.?;
+    HttpsProvider.lookup(self) catch |err| {
+        lockHttps();
+        defer https_mutex.unlock();
+        p.failure = err;
+        p.state = if (p.state == .stopping) .stopped else .failed;
+        bump(p.changed_fd);
+        return;
+    };
+    const endpoint = self.endpoint.?.https;
+    const bridge = HttpsBridge.create(self.alloc, p.runtime, endpoint.host, p.ca_file, p.ca_dir, p.addresses[0..p.address_count]) catch null;
+    // Native initialization never holds the module mutex. A stop that won
+    // while it ran prevents candidate publication and unwinds it here.
+    lockHttps();
+    if (bridge == null or p.state == .stopping) {
+        p.state = if (p.state == .stopping) .stopped else .failed;
+        bump(p.changed_fd);
+        https_mutex.unlock();
+        if (bridge) |b| b.destroy();
+        return;
+    }
+    p.bridge = bridge;
+    p.state = .live;
+    bump(p.changed_fd);
+    https_mutex.unlock();
+    bridge.?.run(p.stop_fd);
+    lockHttps();
+    p.state = if (p.state == .stopping) .stopped else .failed;
+    bump(p.changed_fd);
+    https_mutex.unlock();
+}
+
+/// Stop seals acquisition and wakes owned work; it never frees backing or
+/// closes a handed-out application fd. Caller collection must precede release.
+fn stopHttps(self: *Client) void {
+    lockHttps();
+    defer https_mutex.unlock();
+    if (https_binding != self) return;
+    const p = &self.https_provider.?;
+    p.state = switch (p.state) {
+        .registered => .stopped,
+        .starting, .live => .stopping,
+        else => p.state,
+    };
+    bump(p.stop_fd);
+    bump(p.changed_fd);
+}
+
+fn pendingHttps(self: *Client, fd: posix.fd_t, cancel_fd: posix.fd_t, deadline: i64) !void {
+    if (HttpsBridge.now() >= deadline) return error.HttpsOpenTimedOut;
+    var fds = [_]posix.pollfd{
+        .{ .fd = fd, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = self.https_provider.?.stop_fd, .events = posix.POLL.IN, .revents = 0 },
+        .{ .fd = cancel_fd, .events = posix.POLL.IN, .revents = 0 },
+    };
+    _ = try posix.poll(&fds, @intCast(@max(0, deadline - HttpsBridge.now())));
+    if (fds[1].revents != 0 or fds[2].revents != 0) return error.Canceled;
+    if (HttpsBridge.now() >= deadline) return error.HttpsOpenTimedOut;
+}
+
+fn connectHttps(self: *Client, endpoint: @FieldType(Endpoint, "https"), cancel_fd: posix.fd_t, deadline: i64) !Connection {
+    if (self.https_provider == null) return error.HttpsOwnerMismatch;
+    const p = &self.https_provider.?;
+    // Endpoint equality cannot grant access to a different Client, nor can
+    // a caller change the immutable trust/profile selection of this binding.
+    const own = self.endpoint.?.https;
+    if (!std.mem.eql(u8, own.host, endpoint.host) or own.port != endpoint.port) return error.HttpsOwnerMismatch;
+    while (true) {
+        lockHttps();
+        if (https_binding != self) {
+            https_mutex.unlock();
+            return error.HttpsOwnerMismatch;
+        }
+        switch (p.state) {
+            .registered => {
+                p.state = .starting;
+                https_mutex.unlock();
+                // The sole worker initializes and publishes itself. A canceled
+                // first caller or waiter does not stop a surviving opener.
+                const thread = std.Thread.spawn(.{}, runHttps, .{self}) catch |err| {
+                    lockHttps();
+                    p.failure = err;
+                    p.state = if (p.state == .stopping) .stopped else .failed;
+                    bump(p.changed_fd);
+                    https_mutex.unlock();
+                    return err;
+                };
+                p.thread = thread;
+                continue;
+            },
+            .starting => {
+                https_mutex.unlock();
+                try pendingHttps(self, p.changed_fd, cancel_fd, deadline);
+            },
+            .live => {
+                const bridge = p.bridge.?;
+                https_mutex.unlock();
+                const fd = try bridge.dial();
+                errdefer _ = linux.close(fd);
+                var status: [4]u8 = undefined;
+                var used: usize = 0;
+                while (used < status.len) {
+                    try pendingHttps(self, fd, cancel_fd, deadline);
+                    const n = posix.read(fd, status[used..]) catch |err| switch (err) {
+                        error.WouldBlock => continue,
+                        else => return err,
+                    };
+                    if (n == 0) return error.HttpsAdmissionClosed;
+                    used += n;
+                }
+                if (status[0] != 1) return error.HttpsAdmissionInvalid;
+                switch (status[1]) {
+                    0 => {},
+                    2 => return error.HttpsCertificateRejected,
+                    3 => return error.HttpsOpenTimedOut,
+                    else => return error.HttpsHandshakeFailed,
+                }
+                // Recheck cancellation and serialize the actual fd handoff
+                // against stop, not the subsequent HTTP upgrade's completion.
+                lockHttps();
+                defer https_mutex.unlock();
+                var fds = [_]posix.pollfd{.{ .fd = cancel_fd, .events = posix.POLL.IN, .revents = 0 }};
+                _ = try posix.poll(&fds, 0);
+                if (https_binding != self or p.state != .live or fds[0].revents != 0) return error.Canceled;
+                if (HttpsBridge.now() >= deadline) return error.HttpsOpenTimedOut;
+                const nonblock: usize = @as(u32, @bitCast(linux.O{ .NONBLOCK = true }));
+                const flags = linux.fcntl(fd, linux.F.GETFL, 0);
+                if (linux.errno(flags) != .SUCCESS or
+                    linux.errno(linux.fcntl(fd, linux.F.SETFL, flags & ~nonblock)) != .SUCCESS) return error.HttpsLocalConnectFailed;
+                return .{ .fd = fd, .host = p.http_host };
+            },
+            .failed => {
+                const err = p.failure;
+                https_mutex.unlock();
+                return err;
+            },
+            .stopping, .stopped => {
+                https_mutex.unlock();
+                return error.Canceled;
+            },
+        }
+    }
+}
+
+fn connect(io: std.Io, endpoint: Endpoint, owner: *Client) !Connection {
     switch (endpoint) {
         .unix => |path| {
             const address = try std.Io.net.UnixAddress.init(path);
@@ -319,11 +561,12 @@ fn connect(io: std.Io, endpoint: Endpoint) !Connection {
             const stream = try host_name.connect(io, tcp.port, .{ .mode = .stream });
             return .{ .fd = stream.socket.handle, .host = tcp.host };
         },
+        .https => |secure| return connectHttps(owner, secure, owner.fd, HttpsBridge.now() + 15000),
     }
 }
 
-fn openSocket(alloc: std.mem.Allocator, io: std.Io, endpoint: Endpoint, path: []const u8, protocol: []const u8) !WebSocket {
-    const connection = try connect(io, endpoint);
+fn openSocket(alloc: std.mem.Allocator, io: std.Io, endpoint: Endpoint, owner: *Client, path: []const u8, protocol: []const u8) !WebSocket {
+    const connection = try connect(io, endpoint, owner);
     return WebSocket.handshake(alloc, io, connection.fd, connection.host, path, protocol);
 }
 
@@ -408,7 +651,7 @@ fn firstBlockId(window: std.json.Value) ?[]const u8 {
 }
 
 /// Open a data connection to the block and return it with its nonce.
-fn openData(control: *Control, alloc: std.mem.Allocator, io: std.Io, endpoint: Endpoint, block: Block) !struct { WebSocket, u64 } {
+fn openData(control: *Control, alloc: std.mem.Allocator, io: std.Io, endpoint: Endpoint, owner: *Client, block: Block) !struct { WebSocket, u64 } {
     var ticket_reply = try control.call(alloc, "data.connect", .{
         .session_id = block.session_id,
         .block_id = block.block_id,
@@ -423,7 +666,7 @@ fn openData(control: *Control, alloc: std.mem.Allocator, io: std.Io, endpoint: E
     if ((decoder.calcSizeForSlice(ticket_text) catch return error.ProtocolError) != 16) return error.ProtocolError;
     decoder.decode(hello[1..], ticket_text) catch return error.ProtocolError;
 
-    var data = try openSocket(alloc, io, endpoint, "/api/data", data_protocol);
+    var data = try openSocket(alloc, io, endpoint, owner, "/api/data", data_protocol);
     errdefer data.deinit();
     try data.send(.binary, &hello);
     const welcome = switch (try data.next()) {
@@ -536,8 +779,10 @@ const max_queued_inputs = 4096;
 pub const Client = struct {
     alloc: std.mem.Allocator,
     io: std.Io,
-    environ: std.process.Environ,
     target: []const u8,
+    inputs: std.heap.ArenaAllocator,
+    endpoint: ?Endpoint,
+    https_provider: ?HttpsProvider,
     /// The existing block to attach to, or null for a new shell.
     block_id: ?[]const u8,
     kitty_image_storage_limit: usize,
@@ -558,6 +803,7 @@ pub const Client = struct {
     snapshot: ?vt.snapshot.Decoded = null,
     snapshot_installed: bool = false,
     detaching: bool = false,
+    finished: bool = false,
 
     pub const Options = struct {
         target: []const u8,
@@ -581,6 +827,33 @@ pub const Client = struct {
         const block_id = if (options.block_id) |id| try alloc.dupe(u8, id) else null;
         errdefer if (block_id) |id| alloc.free(id);
 
+        var inputs: std.heap.ArenaAllocator = .init(alloc);
+        errdefer inputs.deinit();
+        const arena = inputs.allocator();
+        var endpoint: ?Endpoint = parseEndpoint(arena, target, environ) catch |err| switch (err) {
+            error.InvalidEndpoint => null, // Keep visible worker-side failure reporting.
+            else => return err,
+        };
+        var provider: ?HttpsProvider = null;
+        if (endpoint != null and endpoint.? == .https) {
+            endpoint.?.https.host = try arena.dupe(u8, endpoint.?.https.host);
+            // Parsing already resolved local/REX_SERVER. Capture that effective
+            // HTTPS input now, rather than consulting the environment later.
+            const effective = if (target.len == 0 or std.mem.eql(u8, target, "local")) environ.getPosix("REX_SERVER").? else target;
+            const rest = effective["https://".len..];
+            const http_host = try arena.dupe(u8, rest[0 .. std.mem.indexOfScalar(u8, rest, '/') orelse rest.len]);
+            const runtime = try arena.dupeSentinel(u8, environ.getPosix("XDG_RUNTIME_DIR") orelse "/tmp", 0);
+            const ca_file = if (environ.getPosix("SSL_CERT_FILE")) |s| try arena.dupeSentinel(u8, s, 0) else null;
+            const ca_dir = if (environ.getPosix("SSL_CERT_DIR")) |s| try arena.dupeSentinel(u8, s, 0) else null;
+            const changed_fd = try eventFd();
+            errdefer _ = linux.close(changed_fd);
+            provider = .{ .runtime = runtime, .ca_file = ca_file, .ca_dir = ca_dir, .http_host = http_host, .changed_fd = changed_fd, .stop_fd = try eventFd() };
+        }
+        errdefer if (provider) |p| {
+            _ = linux.close(p.changed_fd);
+            _ = linux.close(p.stop_fd);
+        };
+
         var fds: [2]i32 = undefined;
         if (linux.errno(linux.socketpair(linux.AF.UNIX, linux.SOCK.STREAM | linux.SOCK.CLOEXEC, 0, &fds)) != .SUCCESS)
             return error.SocketPairFailed;
@@ -595,8 +868,10 @@ pub const Client = struct {
         self.* = .{
             .alloc = alloc,
             .io = io,
-            .environ = environ,
             .target = target,
+            .inputs = inputs,
+            .endpoint = endpoint,
+            .https_provider = provider,
             .block_id = block_id,
             .kitty_image_storage_limit = options.kitty_image_storage_limit,
             .fd = fds[1],
@@ -605,20 +880,59 @@ pub const Client = struct {
             .size = options.size,
             .theme = options.theme,
         };
+        if (provider != null) {
+            lockHttps();
+            defer https_mutex.unlock();
+            if (https_binding != null) return error.HttpsOwnerMismatch;
+            https_binding = self;
+        }
+        errdefer if (provider != null) {
+            lockHttps();
+            defer https_mutex.unlock();
+            std.debug.assert(https_binding == self);
+            https_binding = null;
+        };
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return .{ self, fds[0] };
     }
 
-    /// Wait for the thread and free the client. The App closes its end of
-    /// the socket pair first, which ends the thread.
+    /// The App closes its frontend first, including init rollback. Allow exact
+    /// block cleanup a fixed 2.2 s budget, then abort HTTPS to unblock stalled
+    /// raw-fd calls. Join callers and provider before freeing any backing.
     pub fn deinit(self: *Client) void {
+        if (self.https_provider != null) {
+            const deadline = HttpsBridge.now() + 2200;
+            while (true) {
+                var counter: u64 = undefined;
+                _ = linux.read(self.ready_fd, std.mem.asBytes(&counter), @sizeOf(u64));
+                self.lock();
+                const finished = self.finished;
+                self.mutex.unlock();
+                const left = deadline - HttpsBridge.now();
+                if (finished or left <= 0) break;
+                var fds = [_]posix.pollfd{.{ .fd = self.ready_fd, .events = posix.POLL.IN, .revents = 0 }};
+                _ = posix.poll(&fds, @intCast(left)) catch break;
+            }
+            stopHttps(self);
+        }
         if (self.thread) |thread| thread.join();
+        if (self.https_provider) |*p| {
+            if (p.thread) |thread| thread.join();
+            if (p.bridge) |b| b.destroy();
+            lockHttps();
+            std.debug.assert(https_binding == self);
+            https_binding = null;
+            _ = linux.close(p.changed_fd);
+            _ = linux.close(p.stop_fd);
+            https_mutex.unlock();
+        }
         for (self.input.items) |item| self.alloc.free(item.bytes);
         self.input.deinit(self.alloc);
         if (self.snapshot) |*snapshot| snapshot.deinit(self.alloc);
         _ = linux.close(self.wake_fd);
         _ = linux.close(self.ready_fd);
         self.alloc.free(self.target);
+        self.inputs.deinit();
         if (self.block_id) |id| self.alloc.free(id);
         self.alloc.destroy(self);
     }
@@ -758,6 +1072,12 @@ pub const Client = struct {
     }
 
     fn run(self: *Client) void {
+        defer {
+            self.lock();
+            self.finished = true;
+            self.mutex.unlock();
+            bump(self.ready_fd);
+        }
         var failure_buf: [256]u8 = undefined;
         var failure: []const u8 = "";
         self.session(&failure_buf, &failure) catch |err| {
@@ -765,12 +1085,18 @@ pub const Client = struct {
             // window closes, so it can be read.
             var buf: [512]u8 = undefined;
             const reason = if (failure.len > 0) failure else switch (err) {
-                error.TlsUnsupported => "https endpoints are not supported yet; use http:// or a tailnet listener",
                 error.InvalidEndpoint => "not a Rex endpoint",
+                error.HttpsCertificateRejected => "TLS certificate verification failed",
                 error.BlockNotFound => "no such shell in the monstar session",
                 else => @errorName(err),
             };
-            const message = std.fmt.bufPrint(&buf, "\r\nmonstar: rex {s}: {s}\r\n[press any key to close]", .{ self.target, reason }) catch "";
+            // Never echo rejected endpoint bytes (credentials or terminal
+            // controls), or substitute a private Unix path as the target.
+            const shown_target = if (self.endpoint) |ep| switch (ep) {
+                .https => self.https_provider.?.http_host,
+                else => self.target,
+            } else "endpoint";
+            const message = std.fmt.bufPrint(&buf, "\r\nmonstar: rex {s}: {s}\r\n[press any key to close]", .{ shown_target, reason }) catch "";
             WebSocket.writeAll(self.fd, message) catch {};
             var fds = [_]posix.pollfd{
                 .{ .fd = self.fd, .events = posix.POLL.IN, .revents = 0 },
@@ -794,9 +1120,9 @@ pub const Client = struct {
         var arena_state: std.heap.ArenaAllocator = .init(alloc);
         defer arena_state.deinit();
         const arena = arena_state.allocator();
-        const endpoint = try parseEndpoint(arena, self.target, self.environ);
+        const endpoint = self.endpoint orelse return error.InvalidEndpoint;
 
-        var control: Control = .{ .ws = try openSocket(alloc, io, endpoint, "/api/control", control_protocol) };
+        var control: Control = .{ .ws = try openSocket(alloc, io, endpoint, self, "/api/control", control_protocol) };
         defer {
             control.ws.sendClose();
             control.ws.deinit();
@@ -848,7 +1174,7 @@ pub const Client = struct {
             }
         }
 
-        var data, const nonce = try openData(&control, alloc, io, endpoint, block);
+        var data, const nonce = try openData(&control, alloc, io, endpoint, self, block);
         defer {
             data.sendClose();
             data.deinit();
@@ -1052,7 +1378,15 @@ test "endpoints accept local, unix, http, and tailnet host forms" {
     try std.testing.expectEqual(8000, v6.port);
     try std.testing.expectEqualStrings("fd7a::1", (try parseEndpoint(arena, "fd7a::1", environ)).tcp.host);
 
-    try std.testing.expectError(error.TlsUnsupported, parseEndpoint(arena, "https://box", environ));
+    const secure = (try parseEndpoint(arena, "https://box:8443/", environ)).https;
+    try std.testing.expectEqualStrings("box", secure.host);
+    try std.testing.expectEqual(8443, secure.port);
+    try std.testing.expectEqual(443, (try parseEndpoint(arena, "https://box", environ)).https.port);
+    const secure_v6 = (try parseEndpoint(arena, "https://[::1]:8444", environ)).https;
+    try std.testing.expectEqualStrings("::1", secure_v6.host);
+    try std.testing.expectEqual(8444, secure_v6.port);
+    for ([_][]const u8{ "https://", "https://a@box", "https://box/path", "https://box?x", "https://box/#x", "https://box:0", "https://box:+443", "https://::1", "https://[box]", "https://box\r\nX:1", "https://box%00" }) |bad|
+        try std.testing.expectError(error.InvalidEndpoint, parseEndpoint(arena, bad, environ));
     try std.testing.expectError(error.InvalidEndpoint, parseEndpoint(arena, "ssh://me@box", environ));
     try std.testing.expectError(error.InvalidEndpoint, parseEndpoint(arena, "box:0", environ));
 }
@@ -1132,4 +1466,49 @@ test "mouse events name Rex's buttons and skip the others" {
         \\{"type":"mouse","payload":{"action":"motion","x":3,"y":7,"mods":"ctrl"}}
     , json);
     try std.testing.expectEqual(null, try mouseJson(alloc, .{ .button = .eight }, 0, 0));
+}
+
+test "Client reports rejected HTTPS without echoing credentials or controls" {
+    const client, const frontend = try Client.start(std.testing.allocator, std.testing.io, .empty, .{
+        .target = "https://user:secret@box\x1b[31m",
+        .size = .{ .columns = 80, .rows = 24, .cell_width_px = 10, .cell_height_px = 20 },
+        .theme = .{ .foreground = .{ .r = 255, .g = 255, .b = 255 }, .background = .{ .r = 0, .g = 0, .b = 0 }, .cursor = null, .palette = vt.color.default, .scheme = .dark },
+        .kitty_image_storage_limit = 0,
+    });
+    defer client.deinit();
+    defer _ = linux.close(frontend);
+    var fds = [_]posix.pollfd{.{ .fd = frontend, .events = posix.POLL.IN, .revents = 0 }};
+    try std.testing.expect(try posix.poll(&fds, 2000) > 0);
+    var buf: [512]u8 = undefined;
+    const n = try posix.read(frontend, &buf);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "not a Rex endpoint") != null);
+    try std.testing.expect(std.mem.indexOf(u8, buf[0..n], "secret") == null);
+    try std.testing.expect(std.mem.indexOfScalar(u8, buf[0..n], 0x1b) == null);
+}
+
+test "Client HTTPS preparation rolls back every allocator failure" {
+    // Preparation must return OOM; after start returns, worker failures are
+    // reported asynchronously. Stop at the first successful preparation so
+    // the injection count does not depend on background-thread scheduling.
+    var fail_index: usize = 0;
+    while (true) : (fail_index += 1) {
+        var failing: std.testing.FailingAllocator = .init(std.testing.allocator, .{ .fail_index = fail_index, .resize_fail_index = 0 });
+        const environ: std.process.Environ = .{ .block = .{ .slice = &.{"XDG_RUNTIME_DIR=/nonexistent-monstar-https-test"} } };
+        const result = Client.start(failing.allocator(), std.testing.io, environ, .{
+            .target = "https://127.0.0.1:1",
+            .size = .{ .columns = 80, .rows = 24, .cell_width_px = 10, .cell_height_px = 20 },
+            .theme = .{ .foreground = .{ .r = 255, .g = 255, .b = 255 }, .background = .{ .r = 0, .g = 0, .b = 0 }, .cursor = null, .palette = vt.color.default, .scheme = .dark },
+            .kitty_image_storage_limit = 0,
+        });
+        if (result) |started| {
+            const client, const frontend = started;
+            _ = linux.close(frontend);
+            client.deinit();
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+            break;
+        } else |err| {
+            try std.testing.expectEqual(error.OutOfMemory, err);
+            try std.testing.expectEqual(failing.allocated_bytes, failing.freed_bytes);
+        }
+    }
 }

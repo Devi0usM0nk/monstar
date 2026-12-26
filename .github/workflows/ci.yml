@@ -31,6 +31,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install --yes \
+            ca-certificates \
             curl \
             fonts-noto-cjk \
             fonts-noto-color-emoji \
@@ -38,6 +39,7 @@ jobs:
             libfontconfig1-dev \
             libfreetype-dev \
             libharfbuzz-dev \
+            libssl-dev \
             libvulkan-dev \
             libwayland-dev \
             libxkbcommon-dev \

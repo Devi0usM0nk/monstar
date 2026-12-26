@@ -94,8 +94,8 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
-    // Font stack: fontconfig (discovery) + FreeType (rasterization) +
-    // HarfBuzz (shaping), imported through one translated C header.
+    // Shared bindings for the font/input stack and native OpenSSL APIs.
+    // Application logic stays in Zig; this header only imports libraries.
     const translate_c = b.addTranslateC(.{
         .root_source_file = b.path("src/c.h"),
         .target = target,
@@ -105,6 +105,8 @@ pub fn build(b: *std.Build) void {
     translate_c.linkSystemLibrary("freetype2", .{});
     translate_c.linkSystemLibrary("harfbuzz", .{});
     translate_c.linkSystemLibrary("xkbcommon", .{});
+    translate_c.linkSystemLibrary("ssl", .{});
+    translate_c.linkSystemLibrary("crypto", .{});
     root_module.addImport("c", translate_c.createModule());
 
     // Vulkan types for the optional GPU renderer. Nothing links libvulkan:

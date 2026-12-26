@@ -96,9 +96,20 @@ for this machine's server,
 .IR host [: port ]
 for a listener on a tailnet address (port 7297 by default),
 .BI http:// host\fR[\fP: port\fR]\fP\fR,
+.BI https:// host\fR[\fP: port\fR]\fP\fR,
 or
 .BI unix:// path\fR.
-HTTPS endpoints are not supported.
+HTTPS defaults to port 443 and verifies the certificate chain and the DNS
+name or IP address using OpenSSL 3. Only an empty path or / is accepted;
+credentials, queries and fragments are rejected. No insecure fallback or
+redirect following is provided.
+.B SSL_CERT_FILE
+and
+.B SSL_CERT_DIR
+override the compiled trust locations. An explicitly empty value disables
+that source. The Nix launcher supplies its CA bundle only when
+.B SSL_CERT_FILE
+is unset.
 .TP
 .BI \-\-rex\-block " id"
 With

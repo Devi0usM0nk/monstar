@@ -9,12 +9,14 @@ license=('MIT')
 provides=('monstar')
 conflicts=('monstar')
 depends=(
+  'ca-certificates'
   'dbus'
   'fontconfig'
   'freetype2'
   'glibc'
   'harfbuzz'
   'libxkbcommon'
+  'openssl>=3'
   'wayland'
 )
 optdepends=(
